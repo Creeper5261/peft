@@ -86,6 +86,7 @@ from peft import (
     VeloraConfig,
     VeraConfig,
     WaveFTConfig,
+    cast_mixed_precision_params,
     get_peft_model,
     get_peft_model_state_dict,
     inject_adapter_in_model,
@@ -7576,6 +7577,18 @@ class TestWeightTying:
         model = get_peft_model(self.get_lm_model(), config)
         model.add_adapter("other", config)
         self.assert_lora_tied(model, torch.float32, "other")
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("rank", [1, 4])
+    def test_weight_tying_mixed_precision(self, dtype, rank):
+        config = LoraConfig(r=rank, target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True)
+        model = get_peft_model(self.get_lm_model().to(dtype), config, autocast_adapter_dtype=False)
+        cast_mixed_precision_params(model, dtype)
+        self.assert_lora_tied(model, torch.float32)
+
+        model.set_adapter("default", inference_mode=True)
+        cast_mixed_precision_params(model, dtype)
+        self.assert_lora_tied(model, dtype)
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("autocast_adapter_dtype", [True, False])

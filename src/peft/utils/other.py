@@ -1529,11 +1529,28 @@ def cast_mixed_precision_params(model: torch.nn.Module, dtype: torch.dtype) -> N
             The dtype to cast the non-trainable parameters to. The `dtype` can be `torch.float16` or
     `torch.bfloat16` as per the mixed-precision training you are performing.
     """
+    # Tied LoRA factors are separate parameters viewing the same matrix in opposite orientations.
+    # Cast each matrix once, keeping independent parameters with equal values separate.
+    matrices = {}
     for p in model.parameters():
-        if not p.requires_grad:
-            p.data = p.to(dtype)
+        target_dtype = torch.float32 if p.requires_grad else dtype
+        if p.dtype == target_dtype:
+            continue
+        if (
+            type(p) is torch.nn.Parameter
+            and p.ndim == 2
+            and p.is_floating_point()
+            and not p.is_neg()
+            and p.layout == torch.strided
+            and not p.is_meta
+            and (p.is_contiguous() or p.t().is_contiguous())
+        ):
+            key = (id_tensor_storage(p), p.storage_offset(), p.numel(), p.dtype, target_dtype)
+            if key not in matrices:
+                matrices[key] = p.data.to(target_dtype)
+            p.data = matrices[key].as_strided(p.shape, p.stride())
         else:
-            p.data = p.to(torch.float32)
+            p.data = p.to(target_dtype)
 
 
 def str_to_bool(value: str) -> int:
