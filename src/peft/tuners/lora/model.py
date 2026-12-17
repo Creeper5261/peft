@@ -240,12 +240,27 @@ def _prepare_tied_lora_state_dict_for_load(
     for name, module in tied_layers:
         key_A = f"{name}.lora_A.{adapter_name}.weight"
         key_B = f"{name}.lora_B.{adapter_name}.weight"
-        if (key_A not in state_dict) or (key_B not in state_dict):
+        if key_A not in state_dict and key_B not in state_dict:
+            # Older checkpoints may contain only the embedding. Make the head a no-op
+            # without deleting its slots or hiding the missing keys from strict checks.
+            for head, source in ((module.lora_A, embedding_key_B), (module.lora_B, embedding_key_A)):
+                layer = head[adapter_name]
+                weight = layer.weight
+                if weight.is_meta:
+                    zeros = state_dict[source].new_zeros(weight.shape, dtype=weight.dtype)
+                    layer.weight = nn.Parameter(zeros, requires_grad=weight.requires_grad)
+                else:
+                    weight.data = torch.zeros_like(weight)
             continue
+        if key_A not in state_dict or key_B not in state_dict:
+            raise RuntimeError(f"Incomplete tied LoRA weights for {name} in adapter {adapter_name!r}.")
 
         tied_A = state_dict[embedding_key_B].t()
         tied_B = state_dict[embedding_key_A].t()
         if is_close(state_dict[key_A], tied_A) and is_close(state_dict[key_B], tied_B):
+            # A previous embedding-only or divergent load may have untied this adapter.
+            module.lora_A[adapter_name].weight.data = embedding.lora_embedding_B[adapter_name].t()
+            module.lora_B[adapter_name].weight.data = embedding.lora_embedding_A[adapter_name].t()
             state_dict[key_A] = tied_A
             state_dict[key_B] = tied_B
             continue
@@ -509,6 +524,7 @@ class LoraModel(BaseTuner):
                 lora_alpha=alpha,
                 target_name=current_key,
                 config=lora_config,
+                tied_adapter=tied_adapter,
             )
 
             base_layer = target.get_base_layer()

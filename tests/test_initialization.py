@@ -7571,6 +7571,90 @@ class TestWeightTying:
             assert source.dtype == target.dtype == dtype
             torch.testing.assert_close(source.t(), target, rtol=0, atol=0)
 
+    def test_weight_tying_add_adapter(self):
+        config = LoraConfig(target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True)
+        model = get_peft_model(self.get_lm_model(), config)
+        model.add_adapter("other", config)
+        self.assert_lora_tied(model, torch.float32, "other")
+
+    def get_tiny_llama(self):
+        config = LlamaConfig(
+            vocab_size=16,
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            tie_word_embeddings=True,
+        )
+        return AutoModelForCausalLM.from_config(config).to(self.torch_device).eval()
+
+    @pytest.mark.parametrize("load", [False, True])
+    def test_weight_tying_second_llama_adapter(self, tmp_path, load):
+        base = self.get_tiny_llama()
+        lora = LoraConfig(
+            r=4, target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True, init_lora_weights=False
+        )
+        model = get_peft_model(base, lora)
+        if load:
+            inputs = torch.arange(8, device=self.torch_device).unsqueeze(0)
+            expected = model(inputs).logits
+            model.save_pretrained(tmp_path, save_embedding_layers=False)
+            result = model.load_adapter(tmp_path, "other")
+            assert not result.unexpected_keys
+        else:
+            model.add_adapter("other", lora)
+
+        self.assert_lora_tied(model, torch.float32, "other")
+        if load:
+            model.set_adapter("other")
+            torch.testing.assert_close(model(inputs).logits, expected)
+
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    def test_load_embedding_only_tied_adapter(self, low_cpu_mem_usage):
+        # Older versions could skip the head when adding a second adapter to a tied model.
+        model = get_peft_model(
+            self.get_tiny_llama(),
+            LoraConfig(target_modules=["embed_tokens"], init_lora_weights=False),
+        ).eval()
+        inputs = torch.arange(8, device=self.torch_device).unsqueeze(0)
+        expected = model(inputs).logits
+        weights = get_peft_model_state_dict(model, save_embedding_layers=False)
+        config = LoraConfig(target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True)
+        model.add_adapter("other", config, low_cpu_mem_usage=low_cpu_mem_usage)
+        result = set_peft_model_state_dict(model, weights, adapter_name="other", low_cpu_mem_usage=low_cpu_mem_usage)
+
+        assert any("lm_head.lora_A.other" in key for key in result.missing_keys)
+        assert not any(p.is_meta for p in model.parameters())
+        model.set_adapter("other")
+        torch.testing.assert_close(model(inputs).logits, expected)
+
+    @pytest.mark.parametrize("low_cpu_mem_usage", [False, True])
+    def test_reload_tied_adapter_after_embedding_only(self, low_cpu_mem_usage):
+        config = LoraConfig(
+            target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True, init_lora_weights=False
+        )
+        model = get_peft_model(self.get_tiny_llama(), config).eval()
+        inputs = torch.arange(8, device=self.torch_device).unsqueeze(0)
+        expected = model(inputs).logits
+        weights = get_peft_model_state_dict(model, save_embedding_layers=False)
+        embedding_only = {k: v for k, v in weights.items() if "lm_head" not in k}
+        set_peft_model_state_dict(model, embedding_only, low_cpu_mem_usage=low_cpu_mem_usage)
+        result = set_peft_model_state_dict(model, weights, low_cpu_mem_usage=low_cpu_mem_usage)
+
+        assert not result.unexpected_keys
+        self.assert_lora_tied(model, torch.float32)
+        torch.testing.assert_close(model(inputs).logits, expected)
+
+    def test_incomplete_tied_head_low_cpu_mem_usage(self):
+        config = LoraConfig(target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True)
+        model = get_peft_model(self.get_tiny_llama(), config)
+        weights = get_peft_model_state_dict(model, save_embedding_layers=False)
+        del weights["base_model.model.lm_head.lora_A.weight"]
+        model.add_adapter("other", config, low_cpu_mem_usage=True)
+        with pytest.raises(RuntimeError, match="Incomplete tied LoRA weights"):
+            set_peft_model_state_dict(model, weights, adapter_name="other", low_cpu_mem_usage=True)
+
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("autocast_adapter_dtype", [True, False])
     def test_weight_tying_lora_survives_adapter_dtype_cast(self, dtype, autocast_adapter_dtype):
