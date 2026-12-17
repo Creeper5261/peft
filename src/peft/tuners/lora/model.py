@@ -509,6 +509,7 @@ class LoraModel(BaseTuner):
                 lora_alpha=alpha,
                 target_name=current_key,
                 config=lora_config,
+                tied_adapter=tied_adapter,
             )
 
             base_layer = target.get_base_layer()

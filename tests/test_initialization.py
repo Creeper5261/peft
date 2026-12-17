@@ -7571,6 +7571,12 @@ class TestWeightTying:
             assert source.dtype == target.dtype == dtype
             torch.testing.assert_close(source.t(), target, rtol=0, atol=0)
 
+    def test_weight_tying_add_adapter(self):
+        config = LoraConfig(target_modules=["embed_tokens", "lm_head"], ensure_weight_tying=True)
+        model = get_peft_model(self.get_lm_model(), config)
+        model.add_adapter("other", config)
+        self.assert_lora_tied(model, torch.float32, "other")
+
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("autocast_adapter_dtype", [True, False])
     def test_weight_tying_lora_survives_adapter_dtype_cast(self, dtype, autocast_adapter_dtype):
